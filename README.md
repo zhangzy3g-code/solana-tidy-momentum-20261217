@@ -6,7 +6,7 @@
 
 Entry for [Free Solana Hourly Bars Sprint](https://make.fun/bounty/u-tidy-panda-57-1115-free-solana-e325f39e) on make.fun.
 
-Strategy: every 12 hourly bars, rank the universe by volatility-penalised
-6/12/24h momentum, hold the top 3 symbols trading above their 24h EMA at
-25% of equity each, with a 3% stop-loss on cost between rebalances.
+Strategy: every 8 hourly bars, rank the universe by volatility-penalised
+4/12/24h trend drift, hold the top 3 symbols trading above a slow average
+at 22% of equity each, with a 4% stop-loss on cost between rebalances.
 Paper trading only; nothing is traded for real.

@@ -1,94 +1,95 @@
-// Solana hourly momentum rotation bot (bars-replay/v1).
-// Every 12 bars: rank symbols by volatility-penalised 6/12/24h momentum,
-// keep the top 3 that trade above their 24h EMA, target 25% of equity each.
-// A 3% stop-loss on cost exits any position between rebalances.
+// Hourly rotation for the Solana bars replay (paper only).
+// Rank by trend strength net of realised volatility, hold the leaders
+// that sit above a slow average, cut losers early, rebalance often.
 import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
-const REBALANCE_EVERY = 12;
-const TOP_N = 3;
-const TARGET_BPS = 2500n;
-const STOP_LOSS = 0.97;
-const SLIPPAGE_BPS = 300;
+const EVERY = 8;
+const SLOTS = 3;
+const SLOT_BPS = 2200n;
+const CUT = 0.96;
+const SLIP = 300;
 
-const history = new Map<string, number[]>();
-let pendingBuys: string[] = [];
+const closesBySymbol = new Map<string, number[]>();
+let queued: string[] = [];
 
-function ema(values: number[], period: number): number {
-  const k = 2 / (period + 1);
-  let e = values[0]!;
-  for (let i = 1; i < values.length; i++) e = values[i]! * k + e * (1 - k);
-  return e;
+function slowAverage(series: number[], span: number): number {
+  const weight = 2 / (span + 1);
+  let acc = series[0] as number;
+  for (let i = 1; i < series.length; i++) {
+    acc += ((series[i] as number) - acc) * weight;
+  }
+  return acc;
 }
 
-function score(closes: number[]): number {
-  const n = closes.length;
-  const ret = (h: number) => closes[n - 1]! / closes[n - 1 - h]! - 1;
-  const hourly: number[] = [];
-  for (let i = n - 24; i < n; i++) hourly.push(Math.log(closes[i]! / closes[i - 1]!));
-  const mean = hourly.reduce((a, b) => a + b, 0) / hourly.length;
-  const vol = Math.sqrt(hourly.reduce((a, b) => a + (b - mean) ** 2, 0) / hourly.length);
-  const momentum = 0.5 * ret(6) + 0.3 * ret(12) + 0.2 * ret(24);
-  return momentum - 2.0 * vol;
+function trendScore(series: number[]): number {
+  const last = series[series.length - 1] as number;
+  const back = (h: number) => last / (series[series.length - 1 - h] as number) - 1;
+  const drift = 0.45 * back(4) + 0.35 * back(12) + 0.2 * back(24);
+  const moves: number[] = [];
+  for (let i = series.length - 24; i < series.length; i++) {
+    moves.push(Math.log((series[i] as number) / (series[i - 1] as number)));
+  }
+  const avg = moves.reduce((sum, x) => sum + x, 0) / moves.length;
+  const variance = moves.reduce((sum, x) => sum + (x - avg) * (x - avg), 0) / moves.length;
+  return drift - 2.1 * Math.sqrt(variance);
 }
 
 await runBars({
   onBatch(state, batch) {
     for (const bar of batch.bars) {
-      const sym = state.symbols.get(bar.symbol);
-      if (!sym) continue;
-      const price = Number(bar.c) / 10 ** sym.price_scale;
-      const arr = history.get(bar.symbol) ?? [];
-      arr.push(price);
-      history.set(bar.symbol, arr);
+      const meta = state.symbols.get(bar.symbol);
+      if (!meta) continue;
+      const px = Number(bar.c) / 10 ** meta.price_scale;
+      const series = closesBySymbol.get(bar.symbol) ?? [];
+      series.push(px);
+      closesBySymbol.set(bar.symbol, series);
     }
     if (state.warmingUp) return [];
-    const orders: OrderInput[] = [];
+    const out: OrderInput[] = [];
 
-    // Stop-loss first: exit anything down 3% from cost.
     for (const [symbol, pos] of state.positions) {
       if (pos.qty === 0n) continue;
-      const value = state.value(symbol, pos.qty);
-      if (Number(value) < Number(pos.cost) * STOP_LOSS) {
-        orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: SLIPPAGE_BPS });
-        pendingBuys = pendingBuys.filter((s) => s !== symbol);
+      if (Number(state.value(symbol, pos.qty)) < Number(pos.cost) * CUT) {
+        out.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: SLIP });
+        queued = queued.filter((s) => s !== symbol);
       }
     }
-    if (orders.length > 0) return orders;
+    if (out.length > 0) return out;
 
-    // Buys queued by the previous rebalance (sell proceeds land a bar later).
-    if (pendingBuys.length > 0) {
-      const target = (state.equity * TARGET_BPS) / 10000n;
-      for (const symbol of pendingBuys) {
-        const held = state.value(symbol, state.positions.get(symbol)?.qty ?? 0n);
-        let want = target > held ? target - held : 0n;
+    if (queued.length > 0) {
+      const slotValue = (state.equity * SLOT_BPS) / 10000n;
+      for (const symbol of queued) {
+        const heldValue = state.value(symbol, state.positions.get(symbol)?.qty ?? 0n);
+        let spend = slotValue > heldValue ? slotValue - heldValue : 0n;
         const room = state.weightRoom(symbol);
-        if (want > room) want = room;
-        if (want > state.cash) want = state.cash;
-        if (want >= 1000000n) {
-          orders.push({ side: 'buy', symbol, notional_quote_units: want, max_slippage_bps: SLIPPAGE_BPS });
+        if (spend > room) spend = room;
+        if (spend > state.cash) spend = state.cash;
+        if (spend >= 1000000n) {
+          out.push({ side: 'buy', symbol, notional_quote_units: spend, max_slippage_bps: SLIP });
         }
       }
-      pendingBuys = [];
-      return orders;
+      queued = [];
+      return out;
     }
 
-    if (state.seq % REBALANCE_EVERY !== 0) return [];
-    const ranked: { symbol: string; s: number }[] = [];
-    for (const [symbol, closes] of history) {
-      if (closes.length < 25) continue;
-      const s = score(closes);
-      if (s > 0 && closes[closes.length - 1]! > ema(closes.slice(-48), 24)) {
-        ranked.push({ symbol, s });
+    if (state.seq % EVERY !== 0) return [];
+    const leaders: Array<{ symbol: string; score: number }> = [];
+    for (const [symbol, series] of closesBySymbol) {
+      if (series.length < 25) continue;
+      const score = trendScore(series);
+      const latest = series[series.length - 1] as number;
+      if (score > 0 && latest > slowAverage(series.slice(-40), 20)) {
+        leaders.push({ symbol, score });
       }
     }
-    ranked.sort((a, b) => b.s - a.s);
-    const keep = ranked.slice(0, TOP_N).map((r) => r.symbol);
+    leaders.sort((a, b) => b.score - a.score);
+    const chosen = leaders.slice(0, SLOTS).map((entry) => entry.symbol);
     for (const [symbol, pos] of state.positions) {
-      if (pos.qty > 0n && !keep.includes(symbol)) {
-        orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: SLIPPAGE_BPS });
+      if (pos.qty > 0n && !chosen.includes(symbol)) {
+        out.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: SLIP });
       }
     }
-    pendingBuys = keep;
-    return orders;
+    queued = chosen;
+    return out;
   },
 });
